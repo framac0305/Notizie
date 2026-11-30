@@ -1,11 +1,17 @@
 """Fetches RSS feeds for the configured topics and renders site/index.html."""
+import calendar
 import html
 import re
-from datetime import datetime
+import time
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import feedparser
+import trafilatura
+from deep_translator import GoogleTranslator, MyMemoryTranslator
+from deep_translator.exceptions import TooManyRequests
+from langdetect import LangDetectException, detect
 
 ROME = ZoneInfo("Europe/Rome")
 
@@ -49,16 +55,86 @@ SOURCE_NAMES = {
 
 ITEMS_PER_TOPIC = 6
 SUMMARY_MAX_CHARS = 180
+DETAILED_SUMMARY_MAX_CHARS = 550
 
 TAG_RE = re.compile(r"<[^>]+>")
 
 
-def clean_summary(raw: str) -> str:
+def clean_summary(raw: str, max_chars: int = SUMMARY_MAX_CHARS) -> str:
     text = html.unescape(TAG_RE.sub("", raw or "")).strip()
     text = re.sub(r"\s+", " ", text)
-    if len(text) > SUMMARY_MAX_CHARS:
-        text = text[:SUMMARY_MAX_CHARS].rsplit(" ", 1)[0] + "…"
+    if len(text) > max_chars:
+        text = text[:max_chars].rsplit(" ", 1)[0] + "…"
     return text
+
+
+def is_italian(text: str) -> bool:
+    if not text or not text.strip():
+        return True
+    try:
+        return detect(text) == "it"
+    except LangDetectException:
+        return True
+
+
+def translate_to_italian(text: str) -> str:
+    if not text or is_italian(text):
+        return text
+    for attempt in range(3):
+        try:
+            result = GoogleTranslator(source="auto", target="it").translate(text)
+            time.sleep(0.4)
+            if result:
+                return result
+            break
+        except TooManyRequests:
+            time.sleep(2 * (attempt + 1))
+        except Exception:
+            break
+    try:
+        result = MyMemoryTranslator(source="en-GB", target="it-IT").translate(text[:490])
+        if result:
+            return result
+    except Exception:
+        pass
+    return text
+
+
+BOILERPLATE_MARKERS = (
+    "cookie",
+    "abbonamento",
+    "riproduzione riservata",
+    "privacy policy",
+    "informativa privacy",
+    "consentless",
+    "accetta i cookie",
+)
+
+
+def strip_boilerplate(text: str) -> str:
+    lowered = text.lower()
+    earliest = len(text)
+    for marker in BOILERPLATE_MARKERS:
+        idx = lowered.find(marker)
+        if idx != -1:
+            earliest = min(earliest, idx)
+    return text[:earliest].strip()
+
+
+def fetch_detailed_summary(link: str, fallback: str) -> str:
+    try:
+        downloaded = trafilatura.fetch_url(link)
+        if downloaded:
+            extracted = trafilatura.extract(
+                downloaded, include_comments=False, include_tables=False, favor_precision=True
+            )
+            if extracted:
+                extracted = strip_boilerplate(extracted)
+                if len(extracted) > 40:
+                    return clean_summary(extracted, DETAILED_SUMMARY_MAX_CHARS)
+    except Exception:
+        pass
+    return clean_summary(fallback, DETAILED_SUMMARY_MAX_CHARS)
 
 
 IMG_SRC_RE = re.compile(r'<img[^>]+src="([^"]+)"')
@@ -83,7 +159,7 @@ def extract_image(e) -> str:
     return ""
 
 
-def fetch_topic_entries(urls: list[str]) -> list[dict]:
+def fetch_topic_entries(urls: list[str], today: date) -> list[dict]:
     entries = []
     for url in urls:
         try:
@@ -91,22 +167,25 @@ def fetch_topic_entries(urls: list[str]) -> list[dict]:
         except Exception:
             continue
         for e in parsed.entries:
+            published_parsed = e.get("published_parsed")
+            timestamp = calendar.timegm(published_parsed) if published_parsed else 0
             entries.append(
                 {
                     "title": html.unescape(e.get("title", "").strip()),
                     "link": e.get("link", ""),
                     "summary": clean_summary(e.get("summary", e.get("description", ""))),
                     "image": extract_image(e),
-                    "published_parsed": e.get("published_parsed"),
+                    "timestamp": timestamp,
+                    "date": (
+                        datetime.fromtimestamp(timestamp, tz=ROME).date()
+                        if timestamp
+                        else None
+                    ),
                     "source": SOURCE_NAMES.get(url, parsed.feed.get("title", "")),
                 }
             )
-    import calendar
 
-    entries.sort(
-        key=lambda x: calendar.timegm(x["published_parsed"]) if x["published_parsed"] else 0,
-        reverse=True,
-    )
+    entries.sort(key=lambda x: x["timestamp"], reverse=True)
     seen_titles = set()
     unique = []
     for e in entries:
@@ -114,7 +193,17 @@ def fetch_topic_entries(urls: list[str]) -> list[dict]:
             continue
         seen_titles.add(e["title"])
         unique.append(e)
-    return unique[:ITEMS_PER_TOPIC]
+
+    todays = [e for e in unique if e["date"] == today]
+    rest = [e for e in unique if e["date"] != today]
+    selected = (todays + rest)[:ITEMS_PER_TOPIC]
+
+    for item in selected:
+        item["summary"] = fetch_detailed_summary(item["link"], item["summary"])
+        item["title"] = translate_to_italian(item["title"])
+        item["summary"] = translate_to_italian(item["summary"])
+
+    return selected
 
 
 def render_article(it: dict, lead: bool) -> str:
@@ -238,7 +327,8 @@ if ('serviceWorker' in navigator) {{
 
 def main() -> None:
     generated_at = datetime.now(ROME)
-    digest = {topic: fetch_topic_entries(urls) for topic, urls in FEEDS.items()}
+    today = generated_at.date()
+    digest = {topic: fetch_topic_entries(urls, today) for topic, urls in FEEDS.items()}
 
     site_dir = Path(__file__).resolve().parent.parent / "site"
     site_dir.mkdir(exist_ok=True)
